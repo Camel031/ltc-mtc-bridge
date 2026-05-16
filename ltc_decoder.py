@@ -66,6 +66,14 @@ def _bcd(bits: str) -> int:
     return value
 
 
+_STANDARD_FPS = (23.976, 24.0, 25.0, 29.97, 30.0)
+
+
+def _snap_fps(raw: float) -> float:
+    """Snap a raw rate (Hz) to the nearest standard SMPTE frame rate."""
+    return min(_STANDARD_FPS, key=lambda c: abs(c - raw))
+
+
 def _decode_frame(bits: str, reverse: bool, fps: float) -> Optional[LtcFrame]:
     if len(bits) != FRAME_BITS:
         return None
@@ -111,7 +119,17 @@ class LtcDecoder:
         # Edge-detection state carried across blocks.
         self._prev_sample = 0.0
         self._samples_since_edge = 0
-        self._samples_since_last_frame = 0
+
+        # Global sample counter for sample-accurate frame timing.
+        self._global_sample = 0
+        # Position (in global samples) of the edge that completed the most
+        # recent sync word — i.e. when the previous frame "fired".
+        self._last_frame_sample: Optional[int] = None
+        # Rolling window of recent frame intervals (samples) for fps snap.
+        self._recent_intervals: list[int] = []
+        # Whatever fps we last reported — held until a new estimate is
+        # confident enough to replace it.
+        self._fps_locked: float = 30.0
 
         # Bit-cell width estimate (in samples). A full bit is one long pulse or
         # two short pulses. We track the *short* pulse width and call any
@@ -139,10 +157,12 @@ class LtcDecoder:
         # Use a tiny hysteresis based on local RMS to suppress noise crossings.
         rms = float(np.sqrt(np.mean(block * block))) if block.size else 0.0
         if rms < 1e-5:
-            # Silence — advance the edge counter and bail out.
+            # Silence — advance counters and bail out.
             self._samples_since_edge += block.size
-            self._samples_since_last_frame += block.size
+            self._global_sample += block.size
             return
+
+        block_start = self._global_sample
 
         threshold = max(rms * 0.25, 1e-4)
 
@@ -174,14 +194,14 @@ class LtcDecoder:
             else:
                 interval = idx - last_edge_in_block
             last_edge_in_block = idx
-            self._handle_edge(interval)
+            self._handle_edge(interval, block_start + idx)
 
         # Account for samples after the final edge in this block.
         if last_edge_in_block >= 0:
             self._samples_since_edge = block.size - last_edge_in_block
         else:
             self._samples_since_edge += block.size
-        self._samples_since_last_frame += block.size
+        self._global_sample += block.size
 
         self._prev_sample = float(block[-1])
 
@@ -189,7 +209,7 @@ class LtcDecoder:
     # Bit-level processing
     # ------------------------------------------------------------------
 
-    def _handle_edge(self, interval_samples: int) -> None:
+    def _handle_edge(self, interval_samples: int, sample_pos: int) -> None:
         if interval_samples <= 1:
             return  # spurious chatter
 
@@ -212,16 +232,16 @@ class LtcDecoder:
         if interval_samples < short * 1.5:
             # Half of a "1" bit.
             if self._pending_half:
-                self._push_bit("1")
+                self._push_bit("1", sample_pos)
                 self._pending_half = False
             else:
                 self._pending_half = True
         else:
             # Long pulse = a "0" bit. Any half-bit in progress is noise.
             self._pending_half = False
-            self._push_bit("0")
+            self._push_bit("0", sample_pos)
 
-    def _push_bit(self, bit: str) -> None:
+    def _push_bit(self, bit: str, sample_pos: int) -> None:
         self._bit_window += bit
         if len(self._bit_window) > FRAME_BITS:
             self._bit_window = self._bit_window[-FRAME_BITS:]
@@ -237,9 +257,9 @@ class LtcDecoder:
         else:
             return
 
-        # Estimate fps from the time between frame boundaries.
-        fps = self._estimate_fps()
-        self._samples_since_last_frame = 0
+        # Sample-accurate fps: distance to the previous sync completion.
+        fps = self._update_fps(sample_pos)
+        self._last_frame_sample = sample_pos
 
         if reverse:
             # Window layout in reverse mode: [data of prev frame, in reversed
@@ -254,11 +274,31 @@ class LtcDecoder:
         if frame is not None:
             self.on_frame(frame)
 
-    def _estimate_fps(self) -> float:
-        samples = self._samples_since_last_frame
-        if samples <= 0:
-            return 30.0
-        rate = self.sample_rate / samples
-        # Snap to the nearest standard rate.
-        candidates = (23.976, 24.0, 25.0, 29.97, 30.0)
-        return min(candidates, key=lambda c: abs(c - rate))
+    def _update_fps(self, sample_pos: int) -> float:
+        """Refresh the locked fps based on the latest inter-frame sample interval."""
+        if self._last_frame_sample is None:
+            return self._fps_locked
+
+        interval = sample_pos - self._last_frame_sample
+        if interval <= 0:
+            return self._fps_locked
+
+        # Keep up to the last 5 inter-frame intervals and use the median to
+        # reject the occasional outlier (xrun, scheduling hiccup).
+        self._recent_intervals.append(interval)
+        if len(self._recent_intervals) > 5:
+            self._recent_intervals.pop(0)
+        sorted_intervals = sorted(self._recent_intervals)
+        median = sorted_intervals[len(sorted_intervals) // 2]
+        raw = self.sample_rate / median
+
+        snapped = _snap_fps(raw)
+        # Hysteresis: only switch off the currently locked rate if the new
+        # estimate is consistent (3+ samples agree).
+        if snapped != self._fps_locked:
+            recent_snaps = [_snap_fps(self.sample_rate / i)
+                            for i in self._recent_intervals[-3:]]
+            if len(recent_snaps) >= 3 and all(s == snapped for s in recent_snaps):
+                self._fps_locked = snapped
+        return self._fps_locked
+

@@ -95,34 +95,50 @@ def _is_continuous(prev: _Tc, cur: _Tc, fps_int: int) -> bool:
 
 
 class MtcEncoder:
-    """Quarter-frame MTC generator driven by incoming LTC frames."""
+    """Quarter-frame MTC generator driven by incoming LTC frames.
+
+    If ``fps_override`` is set, that rate is used for both the MTC rate code
+    and the continuity check, regardless of what the decoder reports. This is
+    the recommended mode for live use: receivers (lighting consoles, DAWs)
+    are sensitive to rate changes mid-stream, and the decoder's auto-detect
+    can briefly mis-snap when sync drifts.
+    """
 
     def __init__(self, send: Callable[[Message], None]) -> None:
         self._send = send
         self._prev: Optional[_Tc] = None
-        self._prev_rate_code: Optional[int] = None
+        self._fps_override: Optional[float] = None
+        self._drop_frame_override: Optional[bool] = None
 
     def reset(self) -> None:
         self._prev = None
-        self._prev_rate_code = None
+
+    def set_fps_override(self, fps: Optional[float], drop_frame: bool = False) -> None:
+        """Lock the encoder to a specific fps. Pass ``None`` to return to auto."""
+        self._fps_override = fps
+        self._drop_frame_override = drop_frame if fps is not None else None
+        self._prev = None  # force a full-frame on the next feed
 
     def feed(self,
              hours: int, minutes: int, seconds: int, frames: int,
              fps: float, drop_frame: bool) -> None:
+        if self._fps_override is not None:
+            fps = self._fps_override
+            drop_frame = bool(self._drop_frame_override)
+
         cur = _Tc(hours, minutes, seconds, frames)
         rate = _rate_code(fps, drop_frame)
         fps_int = int(round(fps)) if fps >= 1 else 30
 
-        # Continuous play -> quarter-frames; jump -> full-frame SysEx.
-        if (self._prev is None
-                or rate != self._prev_rate_code
-                or not _is_continuous(self._prev, cur, fps_int)):
+        # Continuity is now defined purely by TC progression, NOT by rate
+        # code. A jittery auto-detected fps must not turn into a stream of
+        # locate messages — that's what was making MA hop frame to frame.
+        if self._prev is None or not _is_continuous(self._prev, cur, fps_int):
             self._send_full_frame(cur, rate)
         else:
             self._send_quarter_frames(self._prev, rate)
 
         self._prev = cur
-        self._prev_rate_code = rate
 
     # ------------------------------------------------------------------
 

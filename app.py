@@ -111,12 +111,29 @@ class App(tk.Tk):
         self._midi_combo.current(0)
         self._midi_combo.grid(row=4, column=1, sticky="ew", **pad)
 
+        ttk.Label(frame, text="MTC Frame Rate:").grid(row=5, column=0, sticky="w", **pad)
+        self._fps_var = tk.StringVar(value="Auto (detect from LTC)")
+        self._fps_combo = ttk.Combobox(
+            frame, textvariable=self._fps_var, state="readonly",
+            values=[
+                "Auto (detect from LTC)",
+                "24",
+                "25",
+                "29.97 NDF",
+                "29.97 DF",
+                "30",
+            ],
+        )
+        self._fps_combo.current(0)
+        self._fps_combo.grid(row=5, column=1, sticky="ew", **pad)
+        self._fps_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_fps_override())
+
         ttk.Button(frame, text="Refresh", command=self._refresh_all).grid(
-            row=5, column=1, sticky="e", **pad,
+            row=6, column=1, sticky="e", **pad,
         )
 
         display_frame = ttk.LabelFrame(frame, text="Timecode")
-        display_frame.grid(row=6, column=0, columnspan=2, sticky="nsew", **pad)
+        display_frame.grid(row=7, column=0, columnspan=2, sticky="nsew", **pad)
         display_frame.columnconfigure(0, weight=1)
         self._tc_var = tk.StringVar(value="--:--:--:--")
         ttk.Label(
@@ -134,10 +151,10 @@ class App(tk.Tk):
         self._dir_disp = tk.StringVar(value="--")
         ttk.Label(info_row, textvariable=self._dir_disp).grid(row=0, column=3, sticky="w", padx=4)
 
-        frame.rowconfigure(6, weight=1)
+        frame.rowconfigure(7, weight=1)
 
         btn_row = ttk.Frame(frame)
-        btn_row.grid(row=7, column=0, columnspan=2, sticky="ew", **pad)
+        btn_row.grid(row=8, column=0, columnspan=2, sticky="ew", **pad)
         btn_row.columnconfigure(1, weight=1)
         self._start_btn = ttk.Button(btn_row, text="Start", command=self._start)
         self._start_btn.grid(row=0, column=0, padx=4)
@@ -198,6 +215,33 @@ class App(tk.Tk):
             self._channel_var.set("")
         self._device_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_channels_for_device())
 
+    # ------------------------------------------------------------------
+    # FPS override handling
+    # ------------------------------------------------------------------
+
+    def _parse_fps_selection(self) -> tuple[Optional[float], bool]:
+        """Return (fps, drop_frame). fps=None means auto-detect."""
+        sel = self._fps_var.get()
+        if sel.startswith("Auto"):
+            return None, False
+        if sel == "24":
+            return 24.0, False
+        if sel == "25":
+            return 25.0, False
+        if sel == "29.97 NDF":
+            return 29.97, False
+        if sel == "29.97 DF":
+            return 29.97, True
+        if sel == "30":
+            return 30.0, False
+        return None, False
+
+    def _apply_fps_override(self) -> None:
+        if self._encoder is None:
+            return
+        fps, drop = self._parse_fps_selection()
+        self._encoder.set_fps_override(fps, drop)
+
     def _update_channels_for_device(self) -> None:
         idx = self._device_combo.current()
         if idx < 0 or idx >= len(self._device_index_map):
@@ -252,6 +296,7 @@ class App(tk.Tk):
             return
 
         self._encoder = MtcEncoder(send=self._safe_midi_send)
+        self._apply_fps_override()
         self._decoder = LtcDecoder(
             sample_rate=sample_rate,
             on_frame=self._on_ltc_frame,
@@ -285,6 +330,7 @@ class App(tk.Tk):
         self._device_combo.configure(state="disabled")
         self._channel_combo.configure(state="disabled")
         self._midi_combo.configure(state="disabled")
+        # fps combo stays editable — user can switch rate live
         self._status_var.set(
             f"Running: {device_info['name']} ch{channel} @ {sample_rate} Hz -> {self._midi_ports[midi_index]}"
         )
@@ -364,9 +410,13 @@ class App(tk.Tk):
                 if kind == "frame":
                     f: LtcFrame = payload
                     self._tc_var.set(str(f))
-                    self._rate_disp.set(
-                        f"{f.fps:g} fps" + (" DF" if f.drop_frame else "")
-                    )
+                    override_fps, override_df = self._parse_fps_selection()
+                    if override_fps is not None:
+                        df = " DF" if override_df else ""
+                        self._rate_disp.set(f"{override_fps:g} fps{df} (locked)")
+                    else:
+                        df = " DF" if f.drop_frame else ""
+                        self._rate_disp.set(f"{f.fps:g} fps{df} (auto)")
                     self._dir_disp.set("reverse" if f.reverse else "forward")
                 elif kind == "status":
                     self._status_var.set(str(payload))
