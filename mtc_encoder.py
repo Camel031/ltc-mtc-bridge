@@ -195,6 +195,10 @@ class MtcEncoder:
         # on MME/DirectSound), QFs still leave at proper cadence instead
         # of bursting and then going silent until the next callback.
         self._next_qf_at: Optional[float] = None
+        # TC whose high pieces (4-7) are owed on the next continuous feed.
+        # Each LTC frame contributes 4 of the 8 pieces (MTC spec cadence),
+        # alternating low pieces (0-3) and high pieces (4-7).
+        self._qf_pending_high: Optional[_Tc] = None
 
     def close(self) -> None:
         if self._owns_scheduler:
@@ -203,6 +207,7 @@ class MtcEncoder:
     def reset(self) -> None:
         self._prev = None
         self._next_qf_at = None
+        self._qf_pending_high = None
         try:
             self._scheduler.clear()
         except Exception:
@@ -213,6 +218,7 @@ class MtcEncoder:
         self._drop_frame_override = drop_frame if fps is not None else None
         self._prev = None
         self._next_qf_at = None
+        self._qf_pending_high = None
         try:
             self._scheduler.clear()
         except Exception:
@@ -249,6 +255,7 @@ class MtcEncoder:
         # is about to be told to forget.
         self._scheduler.clear()
         self._next_qf_at = None
+        self._qf_pending_high = None
         hh = ((rate & 0x03) << 5) | (tc.hours & 0x1F)
         payload = bytes((0xF0, 0x7F, 0x7F, 0x01, 0x01,
                          hh,
@@ -259,21 +266,29 @@ class MtcEncoder:
         self._scheduler.schedule_at(time.perf_counter(), SysExMessage(payload))
 
     def _dispatch_quarter_frames(self, cur: _Tc, rate: int) -> None:
-        # Send all 8 QF pieces for this LTC frame, evenly spread across the
-        # frame interval. The full TC is therefore reassembled every frame
-        # instead of every two — receivers like grandMA show smoother TC
-        # advancement that way, and (more importantly) the inter-piece
-        # cadence stays continuous from frame to frame even when the audio
-        # host buffer delivers several LTC frames in a single callback.
-        pieces = self._all_pieces(cur, rate)
+        # MTC spec cadence: 4 of the 8 QF pieces per LTC frame, evenly
+        # spread across the frame interval. Pieces 0-3 (low nibbles of
+        # frame and seconds) go out on one frame; pieces 4-7 (high
+        # nibbles of seconds, minutes, hours, and the rate code) go out
+        # on the next. A receiver assembles a full TC every two LTC
+        # frames — that's the cadence its MTC clock is built around, so
+        # we honour it instead of sending all 8 pieces at 2x rate.
+        if self._qf_pending_high is not None:
+            tc_to_send = self._qf_pending_high
+            pieces = self._high_pieces(tc_to_send, rate)
+            self._qf_pending_high = None
+        else:
+            pieces = self._low_pieces(cur)
+            self._qf_pending_high = cur
 
         period = 1.0 / max(self._last_fps, 1.0)
-        qf_interval = period / 8.0
+        qf_interval = period / 4.0  # 4 pieces over one frame interval
         now = time.perf_counter()
 
-        # Re-anchor when we're far off (resumed after a stop, or first
-        # frame). Otherwise carry on from where the previous batch ended,
-        # so each piece lands exactly qf_interval after the last one.
+        # Re-anchor when we're far off (start-up, post-locate, long pause).
+        # Otherwise carry on from where the previous batch ended so each
+        # piece lands exactly qf_interval after the last one — even if the
+        # audio callback delivered several LTC frames at once.
         anchor = self._next_qf_at
         if anchor is None or abs(anchor - now) > 2 * period:
             anchor = now
@@ -287,13 +302,18 @@ class MtcEncoder:
         self._next_qf_at = anchor
 
     @staticmethod
-    def _all_pieces(tc: _Tc, rate: int) -> tuple:
-        hh = tc.hours & 0x1F
+    def _low_pieces(tc: _Tc) -> tuple:
         return (
             (0, tc.frames & 0x0F),
             (1, (tc.frames >> 4) & 0x01),
             (2, tc.seconds & 0x0F),
             (3, (tc.seconds >> 4) & 0x03),
+        )
+
+    @staticmethod
+    def _high_pieces(tc: _Tc, rate: int) -> tuple:
+        hh = tc.hours & 0x1F
+        return (
             (4, tc.minutes & 0x0F),
             (5, (tc.minutes >> 4) & 0x03),
             (6, hh & 0x0F),

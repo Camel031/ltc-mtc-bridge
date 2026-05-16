@@ -76,9 +76,16 @@ class App(tk.Tk):
         )
         self._host_combo.grid(row=0, column=1, sticky="ew", **pad)
         if self._host_apis:
-            default_idx = sd.default.hostapi
-            self._host_combo.current(default_idx if 0 <= default_idx < len(self._host_apis) else 0)
-        self._host_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_devices_for_host())
+            # Prefer WASAPI when available — MME's large host buffers tend
+            # to deliver many LTC frames per audio callback, which strains
+            # MTC cadence on the output side.
+            preferred = next(
+                (i for i, h in enumerate(self._host_apis)
+                 if "wasapi" in h["name"].lower()),
+                sd.default.hostapi if 0 <= sd.default.hostapi < len(self._host_apis) else 0,
+            )
+            self._host_combo.current(preferred)
+        self._host_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_host_changed())
 
         ttk.Label(frame, text="Audio Input:").grid(row=1, column=0, sticky="w", **pad)
         self._device_var = tk.StringVar()
@@ -187,6 +194,18 @@ class App(tk.Tk):
         self._midi_combo.current(0)
 
         self._refresh_devices_for_host()
+
+    def _on_host_changed(self) -> None:
+        self._refresh_devices_for_host()
+        host = self._host_var.get().lower()
+        if "mme" in host or "directsound" in host:
+            self._status_var.set(
+                f"Note: {self._host_var.get()} uses large host buffers and"
+                " may cause MTC stutter on the receiver. Prefer WASAPI if"
+                " your interface supports it."
+            )
+        elif self._stream is None:
+            self._status_var.set("Idle.")
 
     def _refresh_devices_for_host(self) -> None:
         host_name = self._host_var.get()
