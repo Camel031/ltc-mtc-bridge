@@ -120,9 +120,8 @@ def test_encoder_ignores_fps_jitter() -> None:
     sched = FakeScheduler()
     enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
 
-    # 5 contiguous frames at jittery fps. After the first (which sends a
-    # Full-Frame for sync), each subsequent feed dispatches 4 QF — half
-    # the 8-piece cycle per LTC frame, per MTC spec.
+    # 5 contiguous frames at jittery fps. After the first (Full-Frame for
+    # sync), each continuous feed dispatches all 8 QF pieces.
     fps_sequence = [30.0, 29.97, 30.0, 29.97, 30.0]
     for i, fps in enumerate(fps_sequence):
         enc.feed(hours=1, minutes=0, seconds=0, frames=i,
@@ -130,37 +129,12 @@ def test_encoder_ignores_fps_jitter() -> None:
 
     sysex_count = sum(1 for _, m in sched.scheduled if isinstance(m, SysExMessage))
     qf_count = sum(1 for _, m in sched.scheduled if isinstance(m, ShortMessage))
-    assert sysex_count == 1, f"expected exactly 1 Full-Frame SysEx, got {sysex_count}"
-    # 4 continuous frames after the first -> 4 QF per frame -> 16 QF total.
-    assert qf_count == 16, f"expected 16 quarter-frame messages, got {qf_count}"
+    assert sysex_count == 1
+    assert qf_count == 4 * 8
 
 
 def test_encoder_qf_cadence_is_spread_over_frame() -> None:
-    """QFs must be scheduled across the LTC frame, not bursted at one instant."""
-    from mtc_encoder import MtcEncoder, ShortMessage
-
-    sched = FakeScheduler()
-    enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
-
-    # First feed sends Full-Frame; second feed sends 4 QF.
-    enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)
-    sched.clear()
-    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)
-
-    qf_entries = [(d, m) for d, m in sched.scheduled if isinstance(m, ShortMessage)]
-    assert len(qf_entries) == 4
-    deadlines = [d for d, _ in qf_entries]
-    spans = max(deadlines) - min(deadlines)
-    period = 1.0 / 30.0
-    # 4 QF spread across (1 frame * 3/4) — i.e. from t to t + 3 * (period/4).
-    expected_span = period * 3 / 4
-    assert abs(spans - expected_span) < 1e-6, (
-        f"QF span was {spans:.6f}s, expected ~{expected_span:.6f}s"
-    )
-
-
-def test_encoder_qf_alternates_low_and_high_pieces() -> None:
-    """Pieces 0-3 (low) and 4-7 (high) must alternate frame by frame."""
+    """8 QFs per feed must be scheduled across one frame interval, not bursted."""
     from mtc_encoder import MtcEncoder, ShortMessage
 
     sched = FakeScheduler()
@@ -168,34 +142,66 @@ def test_encoder_qf_alternates_low_and_high_pieces() -> None:
 
     enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)  # Full-Frame
     sched.clear()
-    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)  # low pieces of TC1
-    enc.feed(0, 0, 0, 2, fps=30.0, drop_frame=False)  # high pieces of TC1
-    enc.feed(0, 0, 0, 3, fps=30.0, drop_frame=False)  # low pieces of TC3
-    enc.feed(0, 0, 0, 4, fps=30.0, drop_frame=False)  # high pieces of TC3
+    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)
 
-    pieces = [((m.data1 >> 4) & 0x07)
-              for _, m in sched.scheduled if isinstance(m, ShortMessage)]
-    assert pieces[0:4] == [0, 1, 2, 3]
-    assert pieces[4:8] == [4, 5, 6, 7]
-    assert pieces[8:12] == [0, 1, 2, 3]
-    assert pieces[12:16] == [4, 5, 6, 7]
+    qf_entries = [(d, m) for d, m in sched.scheduled if isinstance(m, ShortMessage)]
+    assert len(qf_entries) == 8
+    deadlines = [d for d, _ in qf_entries]
+    span = max(deadlines) - min(deadlines)
+    period = 1.0 / 30.0
+    expected_span = period * 7 / 8  # 8 pieces -> 7 intervals of (period/8)
+    assert abs(span - expected_span) < 1e-6
+
+
+def test_encoder_cadence_continues_across_burst_of_feeds() -> None:
+    """Three feeds in one tight call (e.g. one large MME audio block) must
+    still produce a continuous QF stream with no big gaps."""
+    from mtc_encoder import MtcEncoder, ShortMessage
+
+    sched = FakeScheduler()
+    enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
+
+    enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)  # Full-Frame anchor
+    sched.clear()
+    # Simulate a single audio callback delivering 3 LTC frames in <1ms.
+    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)
+    enc.feed(0, 0, 0, 2, fps=30.0, drop_frame=False)
+    enc.feed(0, 0, 0, 3, fps=30.0, drop_frame=False)
+
+    qf_deadlines = sorted(
+        d for d, m in sched.scheduled if isinstance(m, ShortMessage)
+    )
+    assert len(qf_deadlines) == 24  # 3 feeds * 8 QF
+    period = 1.0 / 30.0
+    qf_interval = period / 8.0
+    gaps = [qf_deadlines[i + 1] - qf_deadlines[i]
+            for i in range(len(qf_deadlines) - 1)]
+    max_gap = max(gaps)
+    # No gap larger than ~1 QF interval — i.e. the bursts don't leave
+    # silent stretches for the receiver to interpret as "transport stopped".
+    assert max_gap < qf_interval * 1.5, (
+        f"max gap between scheduled QFs was {max_gap*1000:.3f} ms, "
+        f"expected <= {(qf_interval*1.5)*1000:.3f} ms"
+    )
 
 
 def test_encoder_tolerates_small_decoder_dropouts() -> None:
-    """A 2-frame TC gap (one missed decode) should stay in QF mode, not locate."""
+    """A short TC gap (decoder miss) should stay in QF mode, not locate."""
     from mtc_encoder import MtcEncoder, SysExMessage
 
     sched = FakeScheduler()
     enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
 
-    enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)  # Full-Frame
-    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)  # continuous
-    enc.feed(0, 0, 0, 3, fps=30.0, drop_frame=False)  # decoder missed frame 2
-    enc.feed(0, 0, 0, 4, fps=30.0, drop_frame=False)  # back to continuous
+    enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)
+    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)
+    enc.feed(0, 0, 0, 3, fps=30.0, drop_frame=False)  # missed frame 2
+    enc.feed(0, 0, 0, 4, fps=30.0, drop_frame=False)
+    enc.feed(0, 0, 0, 20, fps=30.0, drop_frame=False)  # missed 15 frames
 
     sysex_count = sum(1 for _, m in sched.scheduled if isinstance(m, SysExMessage))
     assert sysex_count == 1, (
-        f"a 1-frame decoder dropout should not trigger Full-Frame; saw {sysex_count}"
+        f"decoder dropouts under JUMP_THRESHOLD_FRAMES must not trigger "
+        f"Full-Frame; saw {sysex_count}"
     )
 
 
@@ -207,8 +213,8 @@ def test_encoder_large_jump_sends_full_frame() -> None:
     enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
 
     enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)  # Full-Frame #1
-    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)  # continuous
-    enc.feed(0, 0, 10, 0, fps=30.0, drop_frame=False)  # 300-frame jump -> Full-Frame #2
+    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)
+    enc.feed(0, 0, 10, 0, fps=30.0, drop_frame=False)  # 300-frame jump
 
     sysex_count = sum(1 for _, m in sched.scheduled if isinstance(m, SysExMessage))
     assert sysex_count == 2

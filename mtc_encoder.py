@@ -42,7 +42,10 @@ RATE_CODE = {
 
 # Forward TC gap (in frames) that we still treat as "continuous play".
 # Anything bigger is treated as a locate and triggers a Full-Frame SysEx.
-JUMP_THRESHOLD_FRAMES = 5
+# We're permissive on purpose: decoder dropouts of even 10-20 frames are
+# better handled by letting the receiver's TC display "skip" than by
+# firing a locate (which makes the receiver pause to reseek).
+JUMP_THRESHOLD_FRAMES = 30
 
 
 @dataclass
@@ -186,8 +189,12 @@ class MtcEncoder:
         self._fps_override: Optional[float] = None
         self._drop_frame_override: Optional[bool] = None
         self._last_fps: float = 30.0
-        # TC whose high pieces (4-7) are owed on the next continuous feed.
-        self._qf_pending_high: Optional[_Tc] = None
+        # Running anchor for QF dispatch deadlines. Each scheduled QF
+        # advances this by the per-piece interval, so even when the audio
+        # callback delivers several LTC frames in one go (large host buffer
+        # on MME/DirectSound), QFs still leave at proper cadence instead
+        # of bursting and then going silent until the next callback.
+        self._next_qf_at: Optional[float] = None
 
     def close(self) -> None:
         if self._owns_scheduler:
@@ -195,7 +202,7 @@ class MtcEncoder:
 
     def reset(self) -> None:
         self._prev = None
-        self._qf_pending_high = None
+        self._next_qf_at = None
         try:
             self._scheduler.clear()
         except Exception:
@@ -205,7 +212,7 @@ class MtcEncoder:
         self._fps_override = fps
         self._drop_frame_override = drop_frame if fps is not None else None
         self._prev = None
-        self._qf_pending_high = None
+        self._next_qf_at = None
         try:
             self._scheduler.clear()
         except Exception:
@@ -241,7 +248,7 @@ class MtcEncoder:
         # Cancel any QF still in flight — they refer to a TC the receiver
         # is about to be told to forget.
         self._scheduler.clear()
-        self._qf_pending_high = None
+        self._next_qf_at = None
         hh = ((rate & 0x03) << 5) | (tc.hours & 0x1F)
         payload = bytes((0xF0, 0x7F, 0x7F, 0x01, 0x01,
                          hh,
@@ -252,42 +259,41 @@ class MtcEncoder:
         self._scheduler.schedule_at(time.perf_counter(), SysExMessage(payload))
 
     def _dispatch_quarter_frames(self, cur: _Tc, rate: int) -> None:
-        if self._qf_pending_high is not None:
-            # Second half of a 2-frame cycle: send pieces 4-7 of the TC we
-            # buffered last time. `cur` doesn't enter this batch; its low
-            # pieces will be sent next cycle.
-            tc_to_send = self._qf_pending_high
-            pieces = self._high_pieces(tc_to_send, rate)
-            self._qf_pending_high = None
-        else:
-            # First half: send pieces 0-3 of `cur`. Buffer `cur` so its
-            # high pieces go out on the next feed.
-            pieces = self._low_pieces(cur)
-            self._qf_pending_high = cur
+        # Send all 8 QF pieces for this LTC frame, evenly spread across the
+        # frame interval. The full TC is therefore reassembled every frame
+        # instead of every two — receivers like grandMA show smoother TC
+        # advancement that way, and (more importantly) the inter-piece
+        # cadence stays continuous from frame to frame even when the audio
+        # host buffer delivers several LTC frames in a single callback.
+        pieces = self._all_pieces(cur, rate)
 
         period = 1.0 / max(self._last_fps, 1.0)
-        qf_interval = period / 4.0  # 4 QF per LTC frame == spec cadence
-        base = time.perf_counter()
-        for i, (piece, nibble) in enumerate(pieces):
+        qf_interval = period / 8.0
+        now = time.perf_counter()
+
+        # Re-anchor when we're far off (resumed after a stop, or first
+        # frame). Otherwise carry on from where the previous batch ended,
+        # so each piece lands exactly qf_interval after the last one.
+        anchor = self._next_qf_at
+        if anchor is None or abs(anchor - now) > 2 * period:
+            anchor = now
+
+        for piece, nibble in pieces:
             data1 = ((piece & 0x07) << 4) | (nibble & 0x0F)
             self._scheduler.schedule_at(
-                base + i * qf_interval,
-                ShortMessage(status=0xF1, data1=data1),
+                anchor, ShortMessage(status=0xF1, data1=data1),
             )
+            anchor += qf_interval
+        self._next_qf_at = anchor
 
     @staticmethod
-    def _low_pieces(tc: _Tc) -> tuple:
+    def _all_pieces(tc: _Tc, rate: int) -> tuple:
+        hh = tc.hours & 0x1F
         return (
             (0, tc.frames & 0x0F),
             (1, (tc.frames >> 4) & 0x01),
             (2, tc.seconds & 0x0F),
             (3, (tc.seconds >> 4) & 0x03),
-        )
-
-    @staticmethod
-    def _high_pieces(tc: _Tc, rate: int) -> tuple:
-        hh = tc.hours & 0x1F
-        return (
             (4, tc.minutes & 0x0F),
             (5, (tc.minutes >> 4) & 0x03),
             (6, hh & 0x0F),
