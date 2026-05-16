@@ -95,6 +95,19 @@ _winmm.midiOutGetErrorTextW.argtypes = [
 ]
 _winmm.midiOutGetErrorTextW.restype = wintypes.UINT
 
+# Windows multimedia timer period — lets sleep/wait calls return at ~1 ms
+# granularity instead of the default ~15.6 ms scheduler tick.
+_winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+_winmm.timeBeginPeriod.restype = wintypes.UINT
+_winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+_winmm.timeEndPeriod.restype = wintypes.UINT
+
+
+def begin_high_resolution_timer(period_ms: int = 1) -> "ctypes._FuncPointer":
+    """Bump the system timer resolution; returns a callable that undoes it."""
+    _winmm.timeBeginPeriod(period_ms)
+    return lambda: _winmm.timeEndPeriod(period_ms)
+
 
 class MidiError(IOError):
     """winmm.dll returned a non-zero status."""

@@ -343,6 +343,11 @@ class App(tk.Tk):
             except sd.PortAudioError:
                 pass
             self._stream = None
+        if self._encoder is not None:
+            try:
+                self._encoder.close()
+            except Exception:
+                pass
         if self._midi_out is not None:
             try:
                 self._midi_out.close()

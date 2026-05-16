@@ -92,41 +92,139 @@ def test_decoded_fps_is_stable(fps: int) -> None:
     )
 
 
+class FakeScheduler:
+    """Records every scheduled (deadline, message) and treats clear() as a
+    no-op against the historical log — i.e. simulates messages already
+    dispatched by a real worker thread before the encoder cancels future
+    pending items."""
+
+    def __init__(self) -> None:
+        self.scheduled: list = []  # full history; never cleared
+
+    def schedule_at(self, deadline: float, message) -> None:
+        self.scheduled.append((deadline, message))
+
+    def clear(self) -> None:
+        # Real scheduler drops only items not yet sent; for these tests we
+        # assume scheduled items have already left.
+        pass
+
+    def stop(self) -> None:
+        pass
+
+
 def test_encoder_ignores_fps_jitter() -> None:
     """Rate-code fluctuation must not turn continuous TC into Full-Frame spam."""
     from mtc_encoder import MtcEncoder, ShortMessage, SysExMessage
 
-    sent: list = []
-    enc = MtcEncoder(send=sent.append)
+    sched = FakeScheduler()
+    enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
 
-    # Feed 5 contiguous frames where the reported fps wobbles between 30 and
-    # 29.97 — typical of an unstable detector. Continuity by frame number is
-    # intact (0..4 with fps_int = 30 in both cases) so we should see exactly
-    # one Full-Frame SysEx (the very first), then quarter-frames thereafter.
+    # 5 contiguous frames at jittery fps. After the first (which sends a
+    # Full-Frame for sync), each subsequent feed dispatches 4 QF — half
+    # the 8-piece cycle per LTC frame, per MTC spec.
     fps_sequence = [30.0, 29.97, 30.0, 29.97, 30.0]
     for i, fps in enumerate(fps_sequence):
         enc.feed(hours=1, minutes=0, seconds=0, frames=i,
                  fps=fps, drop_frame=False)
 
-    sysex_count = sum(1 for m in sent if isinstance(m, SysExMessage))
-    qf_count = sum(1 for m in sent if isinstance(m, ShortMessage))
+    sysex_count = sum(1 for _, m in sched.scheduled if isinstance(m, SysExMessage))
+    qf_count = sum(1 for _, m in sched.scheduled if isinstance(m, ShortMessage))
     assert sysex_count == 1, f"expected exactly 1 Full-Frame SysEx, got {sysex_count}"
-    # 4 continuous frames * 8 quarter-frame pieces each.
-    assert qf_count == 32, f"expected 32 quarter-frame messages, got {qf_count}"
+    # 4 continuous frames after the first -> 4 QF per frame -> 16 QF total.
+    assert qf_count == 16, f"expected 16 quarter-frame messages, got {qf_count}"
+
+
+def test_encoder_qf_cadence_is_spread_over_frame() -> None:
+    """QFs must be scheduled across the LTC frame, not bursted at one instant."""
+    from mtc_encoder import MtcEncoder, ShortMessage
+
+    sched = FakeScheduler()
+    enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
+
+    # First feed sends Full-Frame; second feed sends 4 QF.
+    enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)
+    sched.clear()
+    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)
+
+    qf_entries = [(d, m) for d, m in sched.scheduled if isinstance(m, ShortMessage)]
+    assert len(qf_entries) == 4
+    deadlines = [d for d, _ in qf_entries]
+    spans = max(deadlines) - min(deadlines)
+    period = 1.0 / 30.0
+    # 4 QF spread across (1 frame * 3/4) — i.e. from t to t + 3 * (period/4).
+    expected_span = period * 3 / 4
+    assert abs(spans - expected_span) < 1e-6, (
+        f"QF span was {spans:.6f}s, expected ~{expected_span:.6f}s"
+    )
+
+
+def test_encoder_qf_alternates_low_and_high_pieces() -> None:
+    """Pieces 0-3 (low) and 4-7 (high) must alternate frame by frame."""
+    from mtc_encoder import MtcEncoder, ShortMessage
+
+    sched = FakeScheduler()
+    enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
+
+    enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)  # Full-Frame
+    sched.clear()
+    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)  # low pieces of TC1
+    enc.feed(0, 0, 0, 2, fps=30.0, drop_frame=False)  # high pieces of TC1
+    enc.feed(0, 0, 0, 3, fps=30.0, drop_frame=False)  # low pieces of TC3
+    enc.feed(0, 0, 0, 4, fps=30.0, drop_frame=False)  # high pieces of TC3
+
+    pieces = [((m.data1 >> 4) & 0x07)
+              for _, m in sched.scheduled if isinstance(m, ShortMessage)]
+    assert pieces[0:4] == [0, 1, 2, 3]
+    assert pieces[4:8] == [4, 5, 6, 7]
+    assert pieces[8:12] == [0, 1, 2, 3]
+    assert pieces[12:16] == [4, 5, 6, 7]
+
+
+def test_encoder_tolerates_small_decoder_dropouts() -> None:
+    """A 2-frame TC gap (one missed decode) should stay in QF mode, not locate."""
+    from mtc_encoder import MtcEncoder, SysExMessage
+
+    sched = FakeScheduler()
+    enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
+
+    enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)  # Full-Frame
+    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)  # continuous
+    enc.feed(0, 0, 0, 3, fps=30.0, drop_frame=False)  # decoder missed frame 2
+    enc.feed(0, 0, 0, 4, fps=30.0, drop_frame=False)  # back to continuous
+
+    sysex_count = sum(1 for _, m in sched.scheduled if isinstance(m, SysExMessage))
+    assert sysex_count == 1, (
+        f"a 1-frame decoder dropout should not trigger Full-Frame; saw {sysex_count}"
+    )
+
+
+def test_encoder_large_jump_sends_full_frame() -> None:
+    """A real locate (large forward jump) should still emit Full-Frame SysEx."""
+    from mtc_encoder import MtcEncoder, SysExMessage
+
+    sched = FakeScheduler()
+    enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
+
+    enc.feed(0, 0, 0, 0, fps=30.0, drop_frame=False)  # Full-Frame #1
+    enc.feed(0, 0, 0, 1, fps=30.0, drop_frame=False)  # continuous
+    enc.feed(0, 0, 10, 0, fps=30.0, drop_frame=False)  # 300-frame jump -> Full-Frame #2
+
+    sysex_count = sum(1 for _, m in sched.scheduled if isinstance(m, SysExMessage))
+    assert sysex_count == 2
 
 
 def test_encoder_fps_override() -> None:
     """When override is set, the rate code in MTC must reflect the override."""
     from mtc_encoder import MtcEncoder, SysExMessage
 
-    sent: list = []
-    enc = MtcEncoder(send=sent.append)
+    sched = FakeScheduler()
+    enc = MtcEncoder(send=lambda _m: None, scheduler=sched)
     enc.set_fps_override(25.0)
     enc.feed(hours=2, minutes=0, seconds=0, frames=0,
              fps=30.0, drop_frame=False)  # detector says 30, override says 25
 
-    sysex = [m for m in sent if isinstance(m, SysExMessage)][0]
-    # F0 7F 7F 01 01 hh mm ss ff F7 ; hh upper bits = rate code, 25 fps -> 1
+    sysex = [m for _, m in sched.scheduled if isinstance(m, SysExMessage)][0]
     hh = sysex.data[5]
     rate_code = (hh >> 5) & 0x03
     assert rate_code == 1, f"rate code should be 1 (25 fps), got {rate_code}"

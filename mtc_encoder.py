@@ -1,33 +1,35 @@
-"""MIDI Timecode (MTC) encoder.
+"""MIDI Timecode (MTC) encoder with cadence-aware Quarter-Frame dispatch.
 
-Emits MTC Quarter-Frame messages (status 0xF1) during normal forward play,
-and a Full-Frame SysEx whenever the source jumps (cue / locate).
+Quarter-Frame messages must arrive at the receiver as a steady stream — the
+receiver's MTC clock interpolates between them, and any gap longer than
+~1 frame interval is interpreted as "transport stopped". The original
+implementation sent all 8 QF pieces in a burst whenever a new LTC frame
+arrived, then left a ~33 ms silence until the next LTC frame; receivers
+like grandMA saw that silence as a stall.
 
-Quarter-frame pieces are sent four per LTC frame, so the full timecode is
-transmitted across two consecutive frames (eight pieces). Each piece is a
-single 2-byte MIDI message:
+This version uses a background scheduler thread to dispatch QFs at the
+standard cadence: 4 pieces per LTC frame, evenly spaced. A complete TC
+takes 2 frames to transmit (low nibbles in frame N, high nibbles in
+frame N+1), which is the MTC spec — so the QF stream is uninterrupted
+at 4*fps Hz and the receiver's clock stays locked.
 
-    F1  <piece:3 | nibble:4>
-
-Piece codes:
-    0 : frame  low nibble
-    1 : frame  high nibble       (bit 0 only)
-    2 : second low nibble
-    3 : second high nibble       (bits 0..2)
-    4 : minute low nibble
-    5 : minute high nibble       (bits 0..2)
-    6 : hour   low nibble
-    7 : hour   high nibble | rate << 1
-        rate: 0=24, 1=25, 2=29.97DF, 3=30
-
-The receiver sees timecode advancing in real time after it has collected at
-least two full pieces from consecutive frames.
+Full-Frame SysEx is reserved for actual jumps (rewind, locate, big gap);
+small forward gaps (decoder dropouts of 2-5 frames) keep using QF so the
+receiver doesn't have to re-locate over what is essentially a glitch.
 """
 
 from __future__ import annotations
 
+import heapq
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional, Union
+
+try:
+    import winmidi  # type: ignore
+except (ImportError, OSError):
+    winmidi = None  # type: ignore[assignment]
 
 
 RATE_CODE = {
@@ -37,6 +39,10 @@ RATE_CODE = {
     29.97: 2,
     30.0: 3,
 }
+
+# Forward TC gap (in frames) that we still treat as "continuous play".
+# Anything bigger is treated as a locate and triggers a Full-Frame SysEx.
+JUMP_THRESHOLD_FRAMES = 5
 
 
 @dataclass
@@ -71,53 +77,139 @@ class _Tc:
     frames: int
 
 
-def _add_frame(tc: _Tc, fps_int: int) -> _Tc:
-    f = tc.frames + 1
-    s, m, h = tc.seconds, tc.minutes, tc.hours
-    if f >= fps_int:
-        f = 0
-        s += 1
-        if s >= 60:
-            s = 0
-            m += 1
-            if m >= 60:
-                m = 0
-                h = (h + 1) % 24
-    return _Tc(h, m, s, f)
+def _frame_number(tc: _Tc, fps_int: int) -> int:
+    return ((tc.hours * 60 + tc.minutes) * 60 + tc.seconds) * fps_int + tc.frames
 
 
-def _is_continuous(prev: _Tc, cur: _Tc, fps_int: int) -> bool:
-    expected = _add_frame(prev, fps_int)
-    return (expected.hours == cur.hours
-            and expected.minutes == cur.minutes
-            and expected.seconds == cur.seconds
-            and expected.frames == cur.frames)
+def _frame_diff(prev: _Tc, cur: _Tc, fps_int: int) -> int:
+    return _frame_number(cur, fps_int) - _frame_number(prev, fps_int)
+
+
+# ----------------------------------------------------------------------
+# Background scheduler — dispatches MIDI messages at scheduled wall-clock
+# times so QF cadence is preserved across LTC frame boundaries.
+# ----------------------------------------------------------------------
+
+
+class QfScheduler:
+    """Thread-safe MIDI dispatcher with per-message deadlines."""
+
+    def __init__(self, send_fn: Callable[[Message], None]) -> None:
+        self._send = send_fn
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._heap: list = []
+        self._seq = 0
+        self._stop = False
+        self._restore_timer: Optional[Callable[[], int]] = None
+        if winmidi is not None:
+            try:
+                self._restore_timer = winmidi.begin_high_resolution_timer(1)
+            except Exception:
+                self._restore_timer = None
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="MtcQfScheduler",
+        )
+        self._thread.start()
+
+    def schedule_at(self, deadline_perf: float, message: Message) -> None:
+        with self._cv:
+            heapq.heappush(self._heap, (deadline_perf, self._seq, message))
+            self._seq += 1
+            self._cv.notify()
+
+    def clear(self) -> None:
+        with self._cv:
+            self._heap.clear()
+            self._cv.notify()
+
+    def stop(self) -> None:
+        with self._cv:
+            self._stop = True
+            self._heap.clear()
+            self._cv.notify_all()
+        self._thread.join(timeout=2.0)
+        if self._restore_timer is not None:
+            try:
+                self._restore_timer()
+            except Exception:
+                pass
+            self._restore_timer = None
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while not self._stop and not self._heap:
+                    self._cv.wait()
+                if self._stop:
+                    return
+                deadline, _, msg = self._heap[0]
+                now = time.perf_counter()
+                wait = deadline - now
+                if wait > 0:
+                    self._cv.wait(timeout=wait)
+                    continue
+                heapq.heappop(self._heap)
+            # Send outside the lock so a slow MIDI driver can't block schedules.
+            try:
+                self._send(msg)
+            except Exception:
+                pass
+
+
+# ----------------------------------------------------------------------
+# Encoder
+# ----------------------------------------------------------------------
 
 
 class MtcEncoder:
     """Quarter-frame MTC generator driven by incoming LTC frames.
 
-    If ``fps_override`` is set, that rate is used for both the MTC rate code
-    and the continuity check, regardless of what the decoder reports. This is
-    the recommended mode for live use: receivers (lighting consoles, DAWs)
-    are sensitive to rate changes mid-stream, and the decoder's auto-detect
-    can briefly mis-snap when sync drifts.
+    For each LTC frame the encoder dispatches 4 of the 8 QF pieces (low
+    nibbles in even cycles, high nibbles in odd cycles) at evenly-spaced
+    times through the frame interval. Full-Frame SysEx is sent only for
+    real jumps; small forward gaps stay in QF mode so a one-frame decoder
+    miss doesn't make the receiver re-locate.
     """
 
-    def __init__(self, send: Callable[[Message], None]) -> None:
-        self._send = send
+    def __init__(self,
+                 send: Callable[[Message], None],
+                 scheduler: Optional[QfScheduler] = None) -> None:
+        if scheduler is None:
+            self._scheduler = QfScheduler(send)
+            self._owns_scheduler = True
+        else:
+            self._scheduler = scheduler
+            self._owns_scheduler = False
+
         self._prev: Optional[_Tc] = None
         self._fps_override: Optional[float] = None
         self._drop_frame_override: Optional[bool] = None
+        self._last_fps: float = 30.0
+        # TC whose high pieces (4-7) are owed on the next continuous feed.
+        self._qf_pending_high: Optional[_Tc] = None
+
+    def close(self) -> None:
+        if self._owns_scheduler:
+            self._scheduler.stop()
 
     def reset(self) -> None:
         self._prev = None
+        self._qf_pending_high = None
+        try:
+            self._scheduler.clear()
+        except Exception:
+            pass
 
     def set_fps_override(self, fps: Optional[float], drop_frame: bool = False) -> None:
-        """Lock the encoder to a specific fps. Pass ``None`` to return to auto."""
         self._fps_override = fps
         self._drop_frame_override = drop_frame if fps is not None else None
-        self._prev = None  # force a full-frame on the next feed
+        self._prev = None
+        self._qf_pending_high = None
+        try:
+            self._scheduler.clear()
+        except Exception:
+            pass
 
     def feed(self,
              hours: int, minutes: int, seconds: int, frames: int,
@@ -125,25 +217,31 @@ class MtcEncoder:
         if self._fps_override is not None:
             fps = self._fps_override
             drop_frame = bool(self._drop_frame_override)
+        if fps > 0:
+            self._last_fps = fps
 
         cur = _Tc(hours, minutes, seconds, frames)
         rate = _rate_code(fps, drop_frame)
         fps_int = int(round(fps)) if fps >= 1 else 30
 
-        # Continuity is now defined purely by TC progression, NOT by rate
-        # code. A jittery auto-detected fps must not turn into a stream of
-        # locate messages — that's what was making MA hop frame to frame.
-        if self._prev is None or not _is_continuous(self._prev, cur, fps_int):
-            self._send_full_frame(cur, rate)
+        if self._prev is None:
+            self._send_full_frame_now(cur, rate)
         else:
-            self._send_quarter_frames(self._prev, rate)
+            diff = _frame_diff(self._prev, cur, fps_int)
+            if 1 <= diff <= JUMP_THRESHOLD_FRAMES:
+                self._dispatch_quarter_frames(cur, rate)
+            else:
+                self._send_full_frame_now(cur, rate)
 
         self._prev = cur
 
     # ------------------------------------------------------------------
 
-    def _send_full_frame(self, tc: _Tc, rate: int) -> None:
-        # F0 7F 7F 01 01 hh mm ss ff F7   (hh upper bits hold the rate code)
+    def _send_full_frame_now(self, tc: _Tc, rate: int) -> None:
+        # Cancel any QF still in flight — they refer to a TC the receiver
+        # is about to be told to forget.
+        self._scheduler.clear()
+        self._qf_pending_high = None
         hh = ((rate & 0x03) << 5) | (tc.hours & 0x1F)
         payload = bytes((0xF0, 0x7F, 0x7F, 0x01, 0x01,
                          hh,
@@ -151,20 +249,47 @@ class MtcEncoder:
                          tc.seconds & 0x3F,
                          tc.frames & 0x1F,
                          0xF7))
-        self._send(SysExMessage(payload))
+        self._scheduler.schedule_at(time.perf_counter(), SysExMessage(payload))
 
-    def _send_quarter_frames(self, tc: _Tc, rate: int) -> None:
-        hh = tc.hours & 0x1F
-        pieces = (
+    def _dispatch_quarter_frames(self, cur: _Tc, rate: int) -> None:
+        if self._qf_pending_high is not None:
+            # Second half of a 2-frame cycle: send pieces 4-7 of the TC we
+            # buffered last time. `cur` doesn't enter this batch; its low
+            # pieces will be sent next cycle.
+            tc_to_send = self._qf_pending_high
+            pieces = self._high_pieces(tc_to_send, rate)
+            self._qf_pending_high = None
+        else:
+            # First half: send pieces 0-3 of `cur`. Buffer `cur` so its
+            # high pieces go out on the next feed.
+            pieces = self._low_pieces(cur)
+            self._qf_pending_high = cur
+
+        period = 1.0 / max(self._last_fps, 1.0)
+        qf_interval = period / 4.0  # 4 QF per LTC frame == spec cadence
+        base = time.perf_counter()
+        for i, (piece, nibble) in enumerate(pieces):
+            data1 = ((piece & 0x07) << 4) | (nibble & 0x0F)
+            self._scheduler.schedule_at(
+                base + i * qf_interval,
+                ShortMessage(status=0xF1, data1=data1),
+            )
+
+    @staticmethod
+    def _low_pieces(tc: _Tc) -> tuple:
+        return (
             (0, tc.frames & 0x0F),
             (1, (tc.frames >> 4) & 0x01),
             (2, tc.seconds & 0x0F),
             (3, (tc.seconds >> 4) & 0x03),
+        )
+
+    @staticmethod
+    def _high_pieces(tc: _Tc, rate: int) -> tuple:
+        hh = tc.hours & 0x1F
+        return (
             (4, tc.minutes & 0x0F),
             (5, (tc.minutes >> 4) & 0x03),
             (6, hh & 0x0F),
             (7, ((hh >> 4) & 0x01) | ((rate & 0x03) << 1)),
         )
-        for piece, nibble in pieces:
-            data1 = ((piece & 0x07) << 4) | (nibble & 0x0F)
-            self._send(ShortMessage(status=0xF1, data1=data1))
