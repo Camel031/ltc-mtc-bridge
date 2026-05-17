@@ -7,6 +7,12 @@ if (-not (Test-Path $py)) {
     Write-Error "Virtual env not found at $py. Run: python -m venv .venv ; .\.venv\Scripts\pip install -r requirements.txt pyinstaller"
 }
 
+$iconPath = Join-Path $here "icon.ico"
+$iconArgs = @()
+if (Test-Path $iconPath) {
+    $iconArgs = @("--icon", $iconPath, "--add-data", "$iconPath;.")
+}
+
 & $py -m PyInstaller `
     --noconfirm `
     --clean `
@@ -15,6 +21,7 @@ if (-not (Test-Path $py)) {
     --name "LtcMtcBridge" `
     --collect-binaries sounddevice `
     --collect-data sounddevice `
+    @iconArgs `
     (Join-Path $here "app.py")
 
 Write-Host ""

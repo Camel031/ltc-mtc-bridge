@@ -2,13 +2,16 @@
 
 Pick a Windows audio driver / input device and a MIDI output port, hit Start,
 and the app will decode LTC arriving on the selected audio channel and emit
-MIDI Timecode (quarter-frame messages, plus a Full-Frame SysEx whenever the
-source jumps).
+MIDI Timecode (quarter-frame messages at standard cadence). UI selections
+are persisted to %APPDATA%/LtcMtcBridge/settings.json so the dropdowns come
+back the way you left them.
 """
 
 from __future__ import annotations
 
+import os
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -17,6 +20,7 @@ from typing import Optional
 import numpy as np
 import sounddevice as sd
 
+import settings
 import winmidi
 from ltc_decoder import LtcDecoder, LtcFrame
 from mtc_encoder import MtcEncoder, Message, ShortMessage, SysExMessage
@@ -27,12 +31,26 @@ DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_BLOCK_SIZE = 256  # ~5 ms at 48 kHz keeps quarter-frame latency low
 
 
+def _resource_path(name: str) -> str:
+    """Locate a bundled asset both in dev mode and in a PyInstaller onefile."""
+    if hasattr(sys, "_MEIPASS"):
+        return os.path.join(sys._MEIPASS, name)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+
+
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("560x440")
+        self.geometry("560x460")
         self.minsize(520, 400)
+
+        # Set the window icon if one is bundled. Failure is non-fatal —
+        # the default Tk feather just keeps showing up.
+        try:
+            self.iconbitmap(_resource_path("icon.ico"))
+        except tk.TclError:
+            pass
 
         # --- audio / midi state ---------------------------------------
         self._stream: Optional[sd.InputStream] = None
@@ -53,6 +71,8 @@ class App(tk.Tk):
 
         self._build_ui()
         self._refresh_devices_for_host()
+        # Apply persisted UI selections, if any, on top of the defaults.
+        self._apply_saved_settings(settings.load())
 
         self.after(50, self._drain_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -96,11 +116,11 @@ class App(tk.Tk):
 
         ttk.Label(frame, text="Sample Rate:").grid(row=2, column=0, sticky="w", **pad)
         self._rate_var = tk.StringVar(value=str(DEFAULT_SAMPLE_RATE))
-        rate_combo = ttk.Combobox(
+        self._rate_combo = ttk.Combobox(
             frame, textvariable=self._rate_var, state="readonly",
             values=["44100", "48000", "88200", "96000"],
         )
-        rate_combo.grid(row=2, column=1, sticky="ew", **pad)
+        self._rate_combo.grid(row=2, column=1, sticky="ew", **pad)
 
         ttk.Label(frame, text="Input Channel:").grid(row=3, column=0, sticky="w", **pad)
         self._channel_var = tk.StringVar(value="1")
@@ -235,6 +255,69 @@ class App(tk.Tk):
         self._device_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_channels_for_device())
 
     # ------------------------------------------------------------------
+    # Settings persistence
+    # ------------------------------------------------------------------
+
+    def _gather_settings(self) -> dict:
+        return {
+            "host_api": self._host_var.get(),
+            "device_label": self._device_var.get(),
+            "sample_rate": self._rate_var.get(),
+            "channel": self._channel_var.get(),
+            "midi_port": self._midi_var.get(),
+            "fps_selection": self._fps_var.get(),
+        }
+
+    def _save_settings(self) -> None:
+        try:
+            settings.save(self._gather_settings())
+        except Exception:
+            # Persistence is best-effort; never let a settings problem
+            # break the running bridge.
+            pass
+
+    def _apply_saved_settings(self, saved: dict) -> None:
+        if not saved:
+            return
+
+        # Host API — if a saved one matches, re-select it and refresh the
+        # device list before applying the device selection.
+        host = saved.get("host_api")
+        host_values = list(self._host_combo["values"])
+        if host and host in host_values:
+            self._host_combo.current(host_values.index(host))
+            self._refresh_devices_for_host()
+
+        device = saved.get("device_label")
+        device_values = list(self._device_combo["values"])
+        if device and device in device_values:
+            self._device_combo.current(device_values.index(device))
+            self._update_channels_for_device()
+
+        rate = saved.get("sample_rate")
+        rate_values = list(self._rate_combo["values"]) if hasattr(self, "_rate_combo") else []
+        if rate and rate in rate_values:
+            self._rate_combo.current(rate_values.index(rate))
+        elif rate:
+            # Allow custom rates not in the preset list.
+            self._rate_var.set(str(rate))
+
+        channel = saved.get("channel")
+        channel_values = list(self._channel_combo["values"])
+        if channel and channel in channel_values:
+            self._channel_combo.current(channel_values.index(channel))
+
+        midi = saved.get("midi_port")
+        midi_values = list(self._midi_combo["values"])
+        if midi and midi in midi_values:
+            self._midi_combo.current(midi_values.index(midi))
+
+        fps = saved.get("fps_selection")
+        fps_values = list(self._fps_combo["values"])
+        if fps and fps in fps_values:
+            self._fps_combo.current(fps_values.index(fps))
+
+    # ------------------------------------------------------------------
     # FPS override handling
     # ------------------------------------------------------------------
 
@@ -353,6 +436,8 @@ class App(tk.Tk):
         self._status_var.set(
             f"Running: {device_info['name']} ch{channel} @ {sample_rate} Hz -> {self._midi_ports[midi_index]}"
         )
+        # Persist the configuration that just worked.
+        self._save_settings()
 
     def _stop(self) -> None:
         if self._stream is not None:
@@ -451,6 +536,7 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
 
     def _on_close(self) -> None:
+        self._save_settings()
         self._stop()
         self.destroy()
 

@@ -18,6 +18,9 @@ on the SDI/audio bus.
 - Continuous MTC Quarter-Frame stream at standard cadence (4 QF per LTC
   frame, evenly spaced). Never mixes in Full-Frame SysEx mid-stream — that
   pattern triggers re-locate pauses on grandMA and most lighting consoles.
+- Settings persistence: every dropdown selection is remembered across runs
+  (stored in `%APPDATA%\LtcMtcBridge\settings.json`). Delete that file to
+  reset to defaults.
 
 ## Download
 
@@ -151,9 +154,13 @@ output contract.
   frames in one go.
 - `winmidi.py` — ctypes wrapper around `winmm.dll`; no python-rtmidi build
   step.
+- `settings.py` — JSON persistence for UI selections under `%APPDATA%`.
 - `ltc_generator.py` — LTC waveform synthesiser used by the tests.
 - `app.py` — Tkinter GUI and PortAudio / winmidi glue.
 - `build_exe.ps1` — PyInstaller one-file build script.
+- `icon.ico` / `make_icon.py` — bundled window-and-exe icon, plus the
+  Pillow script that regenerates it (run only when you want to redesign
+  the icon).
 
 ## Credits
 
