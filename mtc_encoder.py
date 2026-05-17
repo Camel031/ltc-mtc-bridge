@@ -1,21 +1,24 @@
 """MIDI Timecode (MTC) encoder with cadence-aware Quarter-Frame dispatch.
 
-Quarter-Frame messages must arrive at the receiver as a steady stream — the
-receiver's MTC clock interpolates between them, and any gap longer than
-~1 frame interval is interpreted as "transport stopped". The original
-implementation sent all 8 QF pieces in a burst whenever a new LTC frame
-arrived, then left a ~33 ms silence until the next LTC frame; receivers
-like grandMA saw that silence as a stall.
+Design follows ``x42/ltc-tools/jltc2mtc.c`` (the reference LTC->MTC bridge
+from the author of libltc, used by Ardour and Mixbus):
 
-This version uses a background scheduler thread to dispatch QFs at the
-standard cadence: 4 pieces per LTC frame, evenly spaced. A complete TC
-takes 2 frames to transmit (low nibbles in frame N, high nibbles in
-frame N+1), which is the MTC spec — so the QF stream is uninterrupted
-at 4*fps Hz and the receiver's clock stays locked.
-
-Full-Frame SysEx is reserved for actual jumps (rewind, locate, big gap);
-small forward gaps (decoder dropouts of 2-5 frames) keep using QF so the
-receiver doesn't have to re-locate over what is essentially a glitch.
+- Quarter-Frame messages are the only thing we send during normal
+  operation. Each LTC frame produces 4 of the 8 QF pieces, alternating
+  low pieces (0-3) and high pieces (4-7); the receiver assembles a
+  full TC every two LTC frames at the standard MTC cadence of
+  ``fps * 4`` Hz (8.33 ms at 30 fps).
+- We never emit Full-Frame SysEx mid-stream. Earlier versions did so
+  on TC jumps and at startup, but Full-Frame SysEx forces the receiver
+  (grandMA in particular) to pause and re-locate — so a single decoder
+  hiccup that triggered Full-Frame would manifest as a 1-2 second
+  freeze on the lighting console. The reference C bridge avoids this
+  entirely: it just keeps QF flowing regardless of TC continuity, and
+  the receiver naturally tracks whatever value it assembles.
+- Dispatch uses a background scheduler thread with a cumulative
+  ``_next_qf_at`` anchor so QFs stay continuous even when a large
+  host audio buffer (MME/DirectSound) delivers several LTC frames in
+  a single callback.
 """
 
 from __future__ import annotations
@@ -39,13 +42,6 @@ RATE_CODE = {
     29.97: 2,
     30.0: 3,
 }
-
-# Forward TC gap (in frames) that we still treat as "continuous play".
-# Anything bigger is treated as a locate and triggers a Full-Frame SysEx.
-# We're permissive on purpose: decoder dropouts of even 10-20 frames are
-# better handled by letting the receiver's TC display "skip" than by
-# firing a locate (which makes the receiver pause to reseek).
-JUMP_THRESHOLD_FRAMES = 30
 
 
 @dataclass
@@ -78,14 +74,6 @@ class _Tc:
     minutes: int
     seconds: int
     frames: int
-
-
-def _frame_number(tc: _Tc, fps_int: int) -> int:
-    return ((tc.hours * 60 + tc.minutes) * 60 + tc.seconds) * fps_int + tc.frames
-
-
-def _frame_diff(prev: _Tc, cur: _Tc, fps_int: int) -> int:
-    return _frame_number(cur, fps_int) - _frame_number(prev, fps_int)
 
 
 # ----------------------------------------------------------------------
@@ -168,11 +156,13 @@ class QfScheduler:
 class MtcEncoder:
     """Quarter-frame MTC generator driven by incoming LTC frames.
 
-    For each LTC frame the encoder dispatches 4 of the 8 QF pieces (low
-    nibbles in even cycles, high nibbles in odd cycles) at evenly-spaced
-    times through the frame interval. Full-Frame SysEx is sent only for
-    real jumps; small forward gaps stay in QF mode so a one-frame decoder
-    miss doesn't make the receiver re-locate.
+    Per the jltc2mtc reference: every LTC frame dispatches 4 of the 8
+    QF pieces at evenly-spaced times across the frame interval. Pieces
+    0-7 cycle continuously; whatever TC happened to be current when
+    piece 0 was queued is the value the receiver assembles after piece
+    7 arrives. No Full-Frame SysEx is emitted in this mode — the
+    receiver locks on its own once two LTC frames have been
+    transmitted, and stays locked as long as QFs keep flowing.
     """
 
     def __init__(self,
@@ -185,7 +175,6 @@ class MtcEncoder:
             self._scheduler = scheduler
             self._owns_scheduler = False
 
-        self._prev: Optional[_Tc] = None
         self._fps_override: Optional[float] = None
         self._drop_frame_override: Optional[bool] = None
         self._last_fps: float = 30.0
@@ -195,19 +184,23 @@ class MtcEncoder:
         # on MME/DirectSound), QFs still leave at proper cadence instead
         # of bursting and then going silent until the next callback.
         self._next_qf_at: Optional[float] = None
-        # TC whose high pieces (4-7) are owed on the next continuous feed.
-        # Each LTC frame contributes 4 of the 8 pieces (MTC spec cadence),
-        # alternating low pieces (0-3) and high pieces (4-7).
-        self._qf_pending_high: Optional[_Tc] = None
+        # 8-piece QF cycle counter — matches jltc2mtc's
+        # ``next_quarter_frame_to_send`` static. Snapshots the current TC
+        # when it wraps back to 0, then sends pieces of that snapshot for
+        # the rest of the cycle (2 LTC frames). This guarantees a complete,
+        # internally-consistent TC ends up at the receiver every cycle.
+        self._next_piece: int = 0
+        self._cycle_tc: Optional[_Tc] = None
+        self._cycle_rate: int = 0
 
     def close(self) -> None:
         if self._owns_scheduler:
             self._scheduler.stop()
 
     def reset(self) -> None:
-        self._prev = None
         self._next_qf_at = None
-        self._qf_pending_high = None
+        self._next_piece = 0
+        self._cycle_tc = None
         try:
             self._scheduler.clear()
         except Exception:
@@ -216,13 +209,9 @@ class MtcEncoder:
     def set_fps_override(self, fps: Optional[float], drop_frame: bool = False) -> None:
         self._fps_override = fps
         self._drop_frame_override = drop_frame if fps is not None else None
-        self._prev = None
-        self._next_qf_at = None
-        self._qf_pending_high = None
-        try:
-            self._scheduler.clear()
-        except Exception:
-            pass
+        # Don't tear down the QF cycle — that would interrupt the stream
+        # the receiver is currently locked to. Just let the rate code in
+        # the next piece 7 announce the new rate.
 
     def feed(self,
              hours: int, minutes: int, seconds: int, frames: int,
@@ -235,87 +224,59 @@ class MtcEncoder:
 
         cur = _Tc(hours, minutes, seconds, frames)
         rate = _rate_code(fps, drop_frame)
-        fps_int = int(round(fps)) if fps >= 1 else 30
-
-        if self._prev is None:
-            self._send_full_frame_now(cur, rate)
-        else:
-            diff = _frame_diff(self._prev, cur, fps_int)
-            if 1 <= diff <= JUMP_THRESHOLD_FRAMES:
-                self._dispatch_quarter_frames(cur, rate)
-            else:
-                self._send_full_frame_now(cur, rate)
-
-        self._prev = cur
+        self._dispatch_quarter_frames(cur, rate)
 
     # ------------------------------------------------------------------
 
-    def _send_full_frame_now(self, tc: _Tc, rate: int) -> None:
-        # Cancel any QF still in flight — they refer to a TC the receiver
-        # is about to be told to forget.
-        self._scheduler.clear()
-        self._next_qf_at = None
-        self._qf_pending_high = None
-        hh = ((rate & 0x03) << 5) | (tc.hours & 0x1F)
-        payload = bytes((0xF0, 0x7F, 0x7F, 0x01, 0x01,
-                         hh,
-                         tc.minutes & 0x3F,
-                         tc.seconds & 0x3F,
-                         tc.frames & 0x1F,
-                         0xF7))
-        self._scheduler.schedule_at(time.perf_counter(), SysExMessage(payload))
-
     def _dispatch_quarter_frames(self, cur: _Tc, rate: int) -> None:
-        # MTC spec cadence: 4 of the 8 QF pieces per LTC frame, evenly
-        # spread across the frame interval. Pieces 0-3 (low nibbles of
-        # frame and seconds) go out on one frame; pieces 4-7 (high
-        # nibbles of seconds, minutes, hours, and the rate code) go out
-        # on the next. A receiver assembles a full TC every two LTC
-        # frames — that's the cadence its MTC clock is built around, so
-        # we honour it instead of sending all 8 pieces at 2x rate.
-        if self._qf_pending_high is not None:
-            tc_to_send = self._qf_pending_high
-            pieces = self._high_pieces(tc_to_send, rate)
-            self._qf_pending_high = None
-        else:
-            pieces = self._low_pieces(cur)
-            self._qf_pending_high = cur
-
+        # Snapshot the TC at the start of every 8-piece cycle. For the
+        # remaining 7 pieces we reuse this snapshot so the receiver
+        # assembles a self-consistent TC — exactly the jltc2mtc behaviour
+        # (it copies the SMPTETimecode struct when the counter is 0 and
+        # reads from the copy until the cycle finishes).
         period = 1.0 / max(self._last_fps, 1.0)
-        qf_interval = period / 4.0  # 4 pieces over one frame interval
+        qf_interval = period / 4.0
         now = time.perf_counter()
 
-        # Re-anchor when we're far off (start-up, post-locate, long pause).
-        # Otherwise carry on from where the previous batch ended so each
-        # piece lands exactly qf_interval after the last one — even if the
-        # audio callback delivered several LTC frames at once.
         anchor = self._next_qf_at
         if anchor is None or abs(anchor - now) > 2 * period:
             anchor = now
 
-        for piece, nibble in pieces:
-            data1 = ((piece & 0x07) << 4) | (nibble & 0x0F)
+        for _ in range(4):  # 4 QFs per LTC frame
+            if self._next_piece == 0:
+                self._cycle_tc = cur
+                self._cycle_rate = rate
+            assert self._cycle_tc is not None
+            data1 = self._piece_byte(self._cycle_tc, self._cycle_rate,
+                                     self._next_piece)
             self._scheduler.schedule_at(
                 anchor, ShortMessage(status=0xF1, data1=data1),
             )
             anchor += qf_interval
+            self._next_piece = (self._next_piece + 1) % 8
+
         self._next_qf_at = anchor
 
     @staticmethod
-    def _low_pieces(tc: _Tc) -> tuple:
-        return (
-            (0, tc.frames & 0x0F),
-            (1, (tc.frames >> 4) & 0x01),
-            (2, tc.seconds & 0x0F),
-            (3, (tc.seconds >> 4) & 0x03),
-        )
-
-    @staticmethod
-    def _high_pieces(tc: _Tc, rate: int) -> tuple:
+    def _piece_byte(tc: _Tc, rate: int, piece: int) -> int:
+        """Encode a single QF piece byte (status 0xF1 takes this as data1)."""
         hh = tc.hours & 0x1F
-        return (
-            (4, tc.minutes & 0x0F),
-            (5, (tc.minutes >> 4) & 0x03),
-            (6, hh & 0x0F),
-            (7, ((hh >> 4) & 0x01) | ((rate & 0x03) << 1)),
-        )
+        if piece == 0:
+            value = tc.frames & 0x0F
+        elif piece == 1:
+            value = (tc.frames >> 4) & 0x01
+        elif piece == 2:
+            value = tc.seconds & 0x0F
+        elif piece == 3:
+            value = (tc.seconds >> 4) & 0x03
+        elif piece == 4:
+            value = tc.minutes & 0x0F
+        elif piece == 5:
+            value = (tc.minutes >> 4) & 0x03
+        elif piece == 6:
+            value = hh & 0x0F
+        elif piece == 7:
+            value = ((hh >> 4) & 0x01) | ((rate & 0x03) << 1)
+        else:
+            value = 0
+        return ((piece & 0x07) << 4) | (value & 0x0F)
