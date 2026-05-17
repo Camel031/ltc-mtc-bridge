@@ -37,6 +37,41 @@ on the SDI/audio bus.
   the same machine, install
   [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html).
 
+## First-run notes
+
+### "Windows protected your PC" (SmartScreen)
+
+The exe is not code-signed, so Microsoft Defender SmartScreen will warn the
+first time you run it. To proceed:
+
+1. Click **More info**
+2. Click **Run anyway**
+
+You only need to do this once per downloaded file. If the warning keeps
+re-appearing every time you launch, the file has the
+"Mark-of-the-Web" tag from your browser — right-click the exe →
+**Properties** → tick **Unblock** at the bottom → OK. Subsequent runs
+will skip the warning.
+
+A real bypass requires an EV code-signing certificate (around USD 200-500
+per year from Sectigo / DigiCert / etc.). That's the only way Microsoft
+considers a binary trusted out of the gate. Standard OV certificates also
+work eventually but need download volume to build reputation.
+
+### Icon doesn't update after replacing the exe
+
+Windows aggressively caches exe icons. After overwriting the exe with a
+new build, Explorer / taskbar may still show the old icon. Fixes:
+
+- Rename the file once (e.g. `LtcMtcBridge_v04.exe`) — a new filename
+  forces Windows to re-extract.
+- Or run `ie4uinit.exe -show` from PowerShell to flush the shell icon
+  cache, then refresh the folder.
+
+The window's title-bar icon (set inside the app) and the icon embedded
+in the exe itself are always correct in the build; this caching only
+affects what Explorer chooses to draw.
+
 ## Quick start
 
 1. Run `LtcMtcBridge.exe`.
