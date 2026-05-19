@@ -21,6 +21,9 @@ on the SDI/audio bus.
 - Settings persistence: every dropdown selection is remembered across runs
   (stored in `%APPDATA%\LtcMtcBridge\settings.json`). Delete that file to
   reset to defaults.
+- Live stats: LTC frames decoded, MIDI messages sent, MIDI dispatch rate
+  (msg/s) and audio xrun count, refreshed twice a second under the
+  timecode display.
 
 ## Download
 
@@ -57,6 +60,33 @@ A real bypass requires an EV code-signing certificate (around USD 200-500
 per year from Sectigo / DigiCert / etc.). That's the only way Microsoft
 considers a binary trusted out of the gate. Standard OV certificates also
 work eventually but need download volume to build reputation.
+
+### Sign the exe with a Camel0311 self-signed certificate
+
+The release artefacts on GitHub are signed with a self-signed
+code-signing certificate so the publisher shows as `Camel0311` instead
+of `Unknown publisher`. Two PowerShell helpers ship with the repo:
+
+```powershell
+# After running build_exe.ps1 — creates a cert in CurrentUser\My if
+# none exists, then signs dist\LtcMtcBridge.exe with a DigiCert
+# timestamp. Subsequent runs reuse the same cert.
+.\sign_exe.ps1
+```
+
+```powershell
+# One-time per machine: copy the public cert into CurrentUser's
+# Trusted Root + Trusted Publisher stores so Authenticode reports
+# Status = Valid and SmartScreen / UAC stop warning locally.
+.\install_cert.ps1
+```
+
+The self-signed root is **not** trusted on other people's machines by
+default — they will still see SmartScreen ("Run anyway") and right-click
+Properties will say "Verified publisher: Camel0311 (Untrusted)". To get
+SmartScreen out of the way globally you would need an EV code-signing
+certificate (~USD 200-500/year). The self-signed workflow is meant for
+clear publisher identification, not warning-free distribution.
 
 ### Icon doesn't update after replacing the exe
 

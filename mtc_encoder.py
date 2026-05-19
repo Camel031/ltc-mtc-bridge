@@ -93,6 +93,10 @@ class QfScheduler:
         self._seq = 0
         self._stop = False
         self._restore_timer: Optional[Callable[[], int]] = None
+        # Total number of messages actually pushed to the MIDI port —
+        # read by the UI for the stats panel. Single-writer (this
+        # thread) so plain int updates are race-free enough.
+        self.dispatched_count = 0
         if winmidi is not None:
             try:
                 self._restore_timer = winmidi.begin_high_resolution_timer(1)
@@ -144,6 +148,7 @@ class QfScheduler:
             # Send outside the lock so a slow MIDI driver can't block schedules.
             try:
                 self._send(msg)
+                self.dispatched_count += 1
             except Exception:
                 pass
 
@@ -196,6 +201,10 @@ class MtcEncoder:
     def close(self) -> None:
         if self._owns_scheduler:
             self._scheduler.stop()
+
+    @property
+    def messages_sent(self) -> int:
+        return self._scheduler.dispatched_count
 
     def reset(self) -> None:
         self._next_qf_at = None

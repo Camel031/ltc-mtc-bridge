@@ -144,6 +144,9 @@ class LtcDecoder:
         # Rolling 80-bit window so we can resync on the trailing sync word.
         self._bit_window = ""
 
+        # Total LTC frames successfully decoded — read by the UI stats panel.
+        self.frame_count = 0
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -272,6 +275,7 @@ class LtcDecoder:
             frame_bits = self._bit_window
         frame = _decode_frame(frame_bits, reverse, fps)
         if frame is not None:
+            self.frame_count += 1
             self.on_frame(frame)
 
     def _update_fps(self, sample_pos: int) -> float:

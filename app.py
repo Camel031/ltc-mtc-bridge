@@ -13,6 +13,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 from typing import Optional
@@ -59,6 +60,12 @@ class App(tk.Tk):
         self._encoder: Optional[MtcEncoder] = None
         self._selected_channel_idx = 0
 
+        # --- stats counters ------------------------------------------
+        self._xrun_count = 0
+        self._block_count = 0
+        self._stats_last_time: Optional[float] = None
+        self._stats_last_msg_count = 0
+
         # Cross-thread message queue: audio callback -> Tk main loop.
         self._events: "queue.Queue[tuple]" = queue.Queue()
         self._lock = threading.Lock()
@@ -75,6 +82,7 @@ class App(tk.Tk):
         self._apply_saved_settings(settings.load())
 
         self.after(50, self._drain_events)
+        self.after(500, self._update_stats)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------
@@ -169,14 +177,37 @@ class App(tk.Tk):
         ).grid(row=0, column=0, sticky="nsew", pady=12)
 
         info_row = ttk.Frame(display_frame)
-        info_row.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 8))
+        info_row.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
         info_row.columnconfigure(1, weight=1)
+        info_row.columnconfigure(3, weight=1)
         ttk.Label(info_row, text="Rate:").grid(row=0, column=0, sticky="w")
         self._rate_disp = tk.StringVar(value="--")
         ttk.Label(info_row, textvariable=self._rate_disp).grid(row=0, column=1, sticky="w", padx=(4, 16))
         ttk.Label(info_row, text="Direction:").grid(row=0, column=2, sticky="w")
         self._dir_disp = tk.StringVar(value="--")
         ttk.Label(info_row, textvariable=self._dir_disp).grid(row=0, column=3, sticky="w", padx=4)
+
+        stats_row = ttk.Frame(display_frame)
+        stats_row.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 4))
+        stats_row.columnconfigure(1, weight=1)
+        stats_row.columnconfigure(3, weight=1)
+        ttk.Label(stats_row, text="LTC frames:").grid(row=0, column=0, sticky="w")
+        self._ltc_count_var = tk.StringVar(value="0")
+        ttk.Label(stats_row, textvariable=self._ltc_count_var).grid(row=0, column=1, sticky="w", padx=(4, 16))
+        ttk.Label(stats_row, text="MIDI sent:").grid(row=0, column=2, sticky="w")
+        self._midi_count_var = tk.StringVar(value="0")
+        ttk.Label(stats_row, textvariable=self._midi_count_var).grid(row=0, column=3, sticky="w", padx=4)
+
+        stats_row2 = ttk.Frame(display_frame)
+        stats_row2.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 8))
+        stats_row2.columnconfigure(1, weight=1)
+        stats_row2.columnconfigure(3, weight=1)
+        ttk.Label(stats_row2, text="MIDI rate:").grid(row=0, column=0, sticky="w")
+        self._midi_rate_var = tk.StringVar(value="-- msg/s")
+        ttk.Label(stats_row2, textvariable=self._midi_rate_var).grid(row=0, column=1, sticky="w", padx=(4, 16))
+        ttk.Label(stats_row2, text="Audio xruns:").grid(row=0, column=2, sticky="w")
+        self._xrun_var = tk.StringVar(value="0")
+        ttk.Label(stats_row2, textvariable=self._xrun_var).grid(row=0, column=3, sticky="w", padx=4)
 
         frame.rowconfigure(7, weight=1)
 
@@ -397,6 +428,7 @@ class App(tk.Tk):
             self._midi_out = None
             return
 
+        self._reset_stats()
         self._encoder = MtcEncoder(send=self._safe_midi_send)
         self._apply_fps_override()
         self._decoder = LtcDecoder(
@@ -477,7 +509,17 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
 
     def _audio_callback(self, indata, frames, time_info, status) -> None:
+        self._block_count += 1
         if status:
+            # CallbackFlags is truthy if any flag is set. For an InputStream
+            # the one we care about is input_overflow (we couldn't drain the
+            # device fast enough and samples were lost — an LTC frame may
+            # have been clipped, the receiver may then see a TC jump).
+            try:
+                if status.input_overflow:
+                    self._xrun_count += 1
+            except AttributeError:
+                self._xrun_count += 1
             self._events.put(("status", str(status)))
         with self._lock:
             if self._decoder is None:
@@ -511,6 +553,38 @@ class App(tk.Tk):
             self._events.put(("status", f"MIDI send failed: {exc}"))
 
     # ------------------------------------------------------------------
+
+    def _update_stats(self) -> None:
+        """Refresh the stats labels every ~500 ms."""
+        decoder = self._decoder
+        encoder = self._encoder
+
+        if decoder is not None:
+            self._ltc_count_var.set(str(decoder.frame_count))
+        if encoder is not None:
+            sent = encoder.messages_sent
+            self._midi_count_var.set(str(sent))
+            now = time.perf_counter()
+            if self._stats_last_time is not None:
+                dt = now - self._stats_last_time
+                ds = sent - self._stats_last_msg_count
+                if dt > 0.05:
+                    self._midi_rate_var.set(f"{ds / dt:.0f} msg/s")
+            self._stats_last_time = now
+            self._stats_last_msg_count = sent
+        self._xrun_var.set(str(self._xrun_count))
+
+        self.after(500, self._update_stats)
+
+    def _reset_stats(self) -> None:
+        self._xrun_count = 0
+        self._block_count = 0
+        self._stats_last_time = None
+        self._stats_last_msg_count = 0
+        self._ltc_count_var.set("0")
+        self._midi_count_var.set("0")
+        self._midi_rate_var.set("-- msg/s")
+        self._xrun_var.set("0")
 
     def _drain_events(self) -> None:
         try:
