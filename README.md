@@ -6,6 +6,12 @@ real time. Designed for driving lighting consoles (grandMA, etc.) and DAWs
 from any LTC source: generators, video playback software, or another machine
 on the SDI/audio bus.
 
+![LTC -> MTC Bridge main window: audio and MIDI pickers, timecode readout and live stats](docs/images/main-window.png)
+
+The main window before Start: pick the audio input carrying LTC and the MIDI
+port to send MTC on, then press Start. The readout and stats fill in once
+LTC arrives.
+
 ## Features
 
 - Pick the audio host API (MME / DirectSound / WASAPI / ASIO), input device,
