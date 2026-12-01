@@ -2,9 +2,9 @@
 
 A Windows desktop app that listens to SMPTE LTC (Linear Timecode) on an audio
 input and re-broadcasts it as MIDI Timecode (MTC) on a chosen MIDI output, in
-real time. Designed for driving lighting consoles (grandMA, etc.) and DAWs
-from any LTC source: generators, video playback software, or another machine
-on the SDI/audio bus.
+real time. I use it to drive lighting consoles (grandMA and others) and DAWs
+from an LTC source such as a timecode generator, video playback software, or
+another machine.
 
 ![LTC -> MTC Bridge main window: audio and MIDI pickers, timecode readout and live stats](docs/images/main-window.png)
 
@@ -50,54 +50,21 @@ LTC arrives.
 
 ### "Windows protected your PC" (SmartScreen)
 
-The exe is not code-signed, so Microsoft Defender SmartScreen will warn the
-first time you run it. To proceed:
+The exe has no certificate that Windows trusts, so Microsoft Defender
+SmartScreen warns the first time you run it. Click "More info", then
+"Run anyway". You only need to do this once per downloaded file.
 
-1. Click **More info**
-2. Click **Run anyway**
+If the warning comes back on every launch, the file still carries the
+browser's Mark-of-the-Web tag: right-click the exe, open Properties, tick
+"Unblock" at the bottom and click OK.
 
-You only need to do this once per downloaded file. If the warning keeps
-re-appearing every time you launch, the file has the
-"Mark-of-the-Web" tag from your browser. Right-click the exe →
-**Properties** → tick **Unblock** at the bottom → OK. Subsequent runs
-will skip the warning.
-
-A real bypass requires an EV code-signing certificate (around USD 200-500
-per year from Sectigo / DigiCert / etc.). That's the only way Microsoft
-considers a binary trusted out of the gate. Standard OV certificates also
-work eventually but need download volume to build reputation.
-
-### Sign the exe with a Camel0311 self-signed certificate
-
-The release artifacts on GitHub are signed with a self-signed
-code-signing certificate so the publisher shows as `Camel0311` instead
-of `Unknown publisher`. Two PowerShell helpers ship with the repo:
-
-```powershell
-# After running build_exe.ps1: creates a cert in CurrentUser\My if
-# none exists, then signs dist\LtcMtcBridge.exe with a DigiCert
-# timestamp. Subsequent runs reuse the same cert.
-.\sign_exe.ps1
-```
-
-```powershell
-# One-time per machine: copy the public cert into CurrentUser's
-# Trusted Root + Trusted Publisher stores so Authenticode reports
-# Status = Valid and SmartScreen / UAC stop warning locally.
-.\install_cert.ps1
-```
-
-The self-signed root is **not** trusted on other people's machines by
-default. They will still see SmartScreen ("Run anyway") and right-click
-Properties will say "Verified publisher: Camel0311 (Untrusted)". To get
-SmartScreen out of the way globally you would need an EV code-signing
-certificate (~USD 200-500/year). The self-signed workflow is meant for
-clear publisher identification, not warning-free distribution.
+How the release exe is signed, and why SmartScreen still warns, is in
+[docs/code-signing.md](docs/code-signing.md).
 
 ### Icon doesn't update after replacing the exe
 
-Windows aggressively caches exe icons. After overwriting the exe with a
-new build, Explorer / taskbar may still show the old icon. Fixes:
+Windows caches exe icons. After overwriting the exe with a new build,
+Explorer and the taskbar may still show the old icon. Fixes:
 
 - Rename the file once (e.g. `LtcMtcBridge_v04.exe`); a new filename
   forces Windows to re-extract.
@@ -111,7 +78,7 @@ affects what Explorer chooses to draw.
 ## Quick start
 
 1. Run `LtcMtcBridge.exe`.
-2. Audio Driver: pick **Windows WASAPI** (see notes below).
+2. Audio Driver: pick "Windows WASAPI" (see the notes below).
 3. Audio Input: pick the device receiving LTC.
 4. Sample Rate: match what your source is producing (48000 is the common
    one; 44100 also works).
@@ -125,9 +92,10 @@ affects what Explorer chooses to draw.
 
 ## Practical setup notes
 
-### Pick WASAPI, not MME
+### Audio driver
 
-The audio host API matters more than people expect for real-time MTC:
+Use WASAPI or ASIO rather than MME. The host API sets the audio buffer size,
+and large buffers deliver LTC in bursts:
 
 | API | Typical buffer | Real-time suitability |
 | --- | --- | --- |
@@ -175,7 +143,7 @@ automatically; pick that.
 
 In MA's Timecode menu:
 
-- Source: set the timecode slot's source to **MIDI**.
+- Source: set the timecode slot's source to MIDI.
 - Frame Rate: match the rate locked in this bridge. If you locked 30, MA
   must also be 30. Mismatches will play but TC values drift.
 - The timecode slot needs to be assigned to a sequence before it runs.
@@ -235,9 +203,8 @@ output contract.
 
 ## Credits
 
-Reference implementation: [x42/ltc-tools/jltc2mtc.c](https://github.com/x42/ltc-tools/blob/master/jltc2mtc.c)
-by Robin Gareus (author of [libltc](https://github.com/x42/libltc)). The QF
-dispatch and cycle-counter design here mirrors that bridge's behavior.
+Behavior reference: [jltc2mtc.c](https://github.com/x42/ltc-tools/blob/master/jltc2mtc.c)
+from x42/ltc-tools by Robin Gareus.
 
 ## Notes / known limits
 
