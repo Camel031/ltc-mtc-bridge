@@ -6,11 +6,11 @@ real time. I use it to drive lighting consoles (grandMA and others) and DAWs
 from an LTC source such as a timecode generator, video playback software, or
 another machine.
 
-![LTC -> MTC Bridge main window: audio and MIDI pickers, timecode readout and live stats](docs/images/main-window.png)
+![LTC -> MTC Bridge main window in its dark theme, locked to a 25 fps LTC signal at 01:23:49:05 with live stats and the audio and MIDI settings below](docs/images/main-window.png)
 
-The main window before Start: pick the audio input carrying LTC and the MIDI
-port to send MTC on, then press Start. The readout and stats fill in once
-LTC arrives.
+The main window while running. The signal here is generated 25 fps LTC fed
+through the real decoder and encoder. Pick the audio input carrying LTC and
+the MIDI port to send MTC on, then press Start.
 
 ## Features
 
@@ -20,7 +20,9 @@ LTC arrives.
   virtual ports).
 - Manual MTC frame-rate lock (Auto / 24 / 25 / 29.97 NDF / 29.97 DF / 30) so
   the receiver gets a stable rate code even when the source clock drifts.
-- Live timecode display with detected fps and playback direction.
+- Live timecode display with detected fps and playback direction, plus a
+  state light that reads IDLE, NO SIGNAL (running but no LTC for 0.4 s) or
+  LOCKED.
 - Continuous MTC Quarter-Frame stream at standard cadence (4 QF per LTC
   frame, evenly spaced). Never mixes in Full-Frame SysEx mid-stream, because that
   pattern triggers re-locate pauses on grandMA and most lighting consoles.
@@ -78,17 +80,17 @@ affects what Explorer chooses to draw.
 ## Quick start
 
 1. Run `LtcMtcBridge.exe`.
-2. Audio Driver: pick "Windows WASAPI" (see the notes below).
-3. Audio Input: pick the device receiving LTC.
-4. Sample Rate: match what your source is producing (48000 is the common
+2. Driver: pick "Windows WASAPI" (see the notes below).
+3. Device: pick the device receiving LTC.
+4. Sample rate: match what your source is producing (48000 is the common
    one; 44100 also works).
-5. Input Channel: the channel carrying LTC (usually 1).
-6. MIDI Device: pick the port your receiver listens on.
-7. MTC Frame Rate: lock to the rate your LTC source is generating (24 / 25 /
+5. Channel: the channel carrying LTC (usually 1).
+6. Port: pick the port your receiver listens on.
+7. Frame rate: lock to the rate your LTC source is generating (24 / 25 /
    29.97 NDF / 29.97 DF / 30). Auto-detect is fine but locking is more
    reliable.
-8. Click Start. Big timecode readout should advance; the status bar shows
-   the live config.
+8. Click Start. The state light turns green and reads LOCKED once LTC
+   arrives, and the line next to the buttons shows the live config.
 
 ## Practical setup notes
 
